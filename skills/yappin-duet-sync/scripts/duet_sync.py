@@ -8,14 +8,19 @@ import json
 import os
 import sys
 import tempfile
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+DEFAULT_ENDPOINT = "https://api.yappin.studio"
+FRONTEND_TO_API_HOSTS = {
+    "yappin.studio": "api.yappin.studio",
+    "www.yappin.studio": "api.yappin.studio",
+}
 MAX_FILE_BYTES = 4_000_000
 DEFAULT_INCLUDE = ["docs/**/*.md", "README.md", "AGENTS.md"]
 DEFAULT_EXCLUDE = [
@@ -66,6 +71,18 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _normalize_endpoint_url(url: str) -> str:
+    clean = (url or "").strip().rstrip("/")
+    if not clean:
+        return ""
+    parsed = urllib.parse.urlsplit(clean)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and host in FRONTEND_TO_API_HOSTS:
+        api_host = FRONTEND_TO_API_HOSTS[host]
+        return urllib.parse.urlunsplit(("https", api_host, "", "", "")).rstrip("/")
+    return clean
 
 
 def _is_safe_endpoint(url: str) -> bool:
@@ -171,6 +188,131 @@ def _pending_device_path() -> Path:
     return _config_dir() / "pending-device.json"
 
 
+def _projects_index_path() -> Path:
+    return _config_dir() / "projects.json"
+
+
+def _global_manifest_path(repo_root: Path) -> Path:
+    digest = hashlib.sha256(str(repo_root.resolve()).encode("utf-8")).hexdigest()[:16]
+    return _config_dir() / "projects" / f"{digest}.json"
+
+
+def _load_projects_index() -> Dict[str, str]:
+    idx_path = _projects_index_path()
+    if not idx_path.exists():
+        return {}
+    try:
+        data = json.loads(idx_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _save_global_project_link(repo_root: Path, manifest_path: Path) -> None:
+    index = _load_projects_index()
+    index[str(repo_root.resolve())] = str(manifest_path.resolve())
+    _write_json_atomic(_projects_index_path(), index)
+
+
+def _is_global_manifest(manifest_path: Path) -> bool:
+    try:
+        manifest_path.resolve().relative_to((_config_dir() / "projects").resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_manifest_path(manifest_arg: Optional[str], cwd: Optional[Path] = None) -> Path:
+    base = (cwd or Path.cwd()).resolve()
+    raw = (manifest_arg or ".yappin-duet.json").strip() or ".yappin-duet.json"
+    if raw != ".yappin-duet.json":
+        return Path(raw)
+    local = base / ".yappin-duet.json"
+    if local.exists():
+        return local
+    mapped = _load_projects_index().get(str(base))
+    if mapped and Path(mapped).exists():
+        return Path(mapped)
+    return local
+
+
+def _list_saved_endpoints() -> List[str]:
+    cred_path = _credentials_path()
+    if not cred_path.exists():
+        return []
+    try:
+        data = json.loads(cred_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    return [
+        str(k).rstrip("/")
+        for k, v in data.items()
+        if isinstance(k, str) and isinstance(v, dict) and str(v.get("token") or "").strip()
+    ]
+
+
+def _resolve_endpoint(explicit: str = "", manifest_path: Optional[Path] = None) -> str:
+    if explicit.strip():
+        return _normalize_endpoint_url(explicit)
+    if manifest_path is not None and manifest_path.exists():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and str(loaded.get("endpoint") or "").strip():
+                return _normalize_endpoint_url(str(loaded["endpoint"]))
+        except (OSError, ValueError):
+            pass
+    env_ep = (os.environ.get("YAPPIN_ENDPOINT") or "").strip()
+    if env_ep:
+        return _normalize_endpoint_url(env_ep)
+    saved = _list_saved_endpoints()
+    if len(saved) == 1:
+        return _normalize_endpoint_url(saved[0])
+    return DEFAULT_ENDPOINT
+
+
+def _can_open_browser() -> bool:
+    if os.environ.get("YAPPIN_NO_BROWSER") == "1":
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("CI") == "true":
+        return False
+    if sys.platform.startswith("linux"):
+        return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return True
+
+
+def _maybe_open_browser(url: str, *, allow_open: bool, browser_opener: Any = None) -> bool:
+    if not allow_open or not url:
+        return False
+    try:
+        if browser_opener is not None:
+            return bool(browser_opener(url))
+        if not _can_open_browser():
+            return False
+        return bool(webbrowser.open(url, new=2))
+    except Exception:
+        return False
+
+
+def _match_space_score(space: Dict[str, Any], hint: str) -> int:
+    clean_hint = (hint or "").strip().lower()
+    name = str(space.get("name") or "").strip().lower()
+    if not clean_hint or not name:
+        return 0
+    if name == clean_hint:
+        return 3
+    norm_hint = "".join(ch for ch in clean_hint if ch.isalnum())
+    norm_name = "".join(ch for ch in name if ch.isalnum())
+    if norm_hint and norm_name == norm_hint:
+        return 2
+    if norm_hint and (norm_hint in norm_name or norm_name in norm_hint):
+        return 1
+    return 0
+
+
 def _write_secret_json_atomic(path: Path, data: Dict[str, Any]) -> None:
     content = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -255,11 +397,19 @@ def _http_json_public(
         return int(exc.code), body if isinstance(body, dict) else {}
 
 
-def _write_manifest_from_duet(manifest_path: Path, endpoint: str, duet: Dict[str, Any]) -> None:
+def _write_manifest_from_duet(
+    manifest_path: Path,
+    endpoint: str,
+    duet: Dict[str, Any],
+    *,
+    root_dir: Optional[Path] = None,
+    global_link: bool = False,
+) -> Path:
+    target_path = _global_manifest_path(root_dir or Path.cwd()) if global_link else manifest_path
     existing: Dict[str, Any] = {}
-    if manifest_path.exists():
+    if target_path.exists():
         try:
-            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            loaded = json.loads(target_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 existing = loaded
         except (OSError, ValueError):
@@ -275,19 +425,203 @@ def _write_manifest_from_duet(manifest_path: Path, endpoint: str, duet: Dict[str
         "zones": list(duet.get("zones") or existing.get("zones") or []),
         "state": dict(existing.get("state") or {"versions": {}, "hashes": {}, "nodeIds": {}}),
     }
-    _write_json_atomic(manifest_path, manifest)
+    if global_link:
+        resolved_root = (root_dir or Path.cwd()).resolve()
+        manifest["root"] = str(resolved_root)
+        _write_json_atomic(target_path, manifest)
+        _save_global_project_link(resolved_root, target_path)
+    else:
+        _write_json_atomic(target_path, manifest)
+    return target_path
+
+
+def show_status(
+    manifest_path: Path,
+    *,
+    explicit_endpoint: str = "",
+    token_env: str = "YAPPIN_MCP_TOKEN",
+    as_json: bool = False,
+) -> int:
+    endpoint = _resolve_endpoint(explicit_endpoint, manifest_path if manifest_path.exists() else None)
+    env_tok = (os.environ.get(token_env) or "").strip()
+    saved_tok = _load_saved_token(endpoint)
+    token_source = "env" if env_tok else ("credentials" if saved_tok else "none")
+    manifest_exists = manifest_path.exists()
+    manifest_mode = (
+        ("global" if _is_global_manifest(manifest_path) else "local")
+        if manifest_exists
+        else "none"
+    )
+    world_id = None
+    default_zone = None
+    if manifest_exists:
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                world_id = str(loaded.get("worldId") or "").strip() or None
+                default_zone = str(loaded.get("defaultZone") or "").strip() or None
+        except (OSError, ValueError):
+            pass
+    pending_exists = _pending_device_path().exists()
+    saved_endpoints = _list_saved_endpoints()
+    info = {
+        "ok": True,
+        "endpoint": endpoint,
+        "hasToken": bool(env_tok or saved_tok),
+        "tokenSource": token_source,
+        "savedEndpoints": saved_endpoints,
+        "manifestPath": str(manifest_path),
+        "manifestExists": manifest_exists,
+        "manifestMode": manifest_mode,
+        "worldId": world_id,
+        "defaultZone": default_zone,
+        "pendingAuth": pending_exists,
+    }
+    if as_json:
+        print(json.dumps(info, ensure_ascii=False))
+    else:
+        print(
+            f"STATUS endpoint={endpoint} token={token_source} manifest={manifest_mode} "
+            f"world={world_id or '-'} zone={default_zone or '-'} pending={int(pending_exists)}"
+        )
+    return 0
+
+
+def _fetch_duet_spaces(
+    endpoint: str,
+    token: str,
+    *,
+    opener: Any = None,
+) -> List[Dict[str, Any]]:
+    http_call = opener or _http_json
+    resp = http_call(f"{endpoint.rstrip('/')}/api/v1/mcp/duet/spaces", token, method="GET")
+    spaces = resp.get("duet_spaces") if isinstance(resp, dict) else None
+    if not isinstance(spaces, list):
+        return []
+    return [item for item in spaces if isinstance(item, dict) and item.get("id")]
+
+
+def list_worlds(
+    endpoint: str = "",
+    *,
+    manifest_path: Optional[Path] = None,
+    project_hint: str = "",
+    token_env: str = "YAPPIN_MCP_TOKEN",
+    as_json: bool = False,
+    opener: Any = None,
+) -> int:
+    clean_ep = _resolve_endpoint(endpoint, manifest_path)
+    if not clean_ep or not _is_safe_endpoint(clean_ep):
+        print("ERROR valid HTTPS --endpoint is required (localhost HTTP allowed)", file=sys.stderr)
+        return 1
+    token = _resolve_token(clean_ep, token_env)
+    if not token:
+        print(f"ERROR missing env {token_env} and saved credentials (run --connect-start)", file=sys.stderr)
+        return 2
+    try:
+        spaces = _fetch_duet_spaces(clean_ep, token, opener=opener)
+    except urllib.error.HTTPError as exc:
+        print(f"ERROR HTTP {exc.code}", file=sys.stderr)
+        return 2
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        print(f"ERROR network: {exc}", file=sys.stderr)
+        return 2
+    hint = (project_hint or Path.cwd().name).strip()
+    scored = [(idx, _match_space_score(sp, hint), sp) for idx, sp in enumerate(spaces)]
+    best_score = max((s for _, s, _ in scored), default=0)
+    best_idx = next((idx for idx, s, _ in scored if s == best_score and s > 0), 0 if len(spaces) == 1 else -1)
+    enriched: List[Dict[str, Any]] = []
+    for idx, _score, sp in scored:
+        enriched.append({**sp, "recommended": idx == best_idx})
+    if as_json:
+        print(json.dumps({"ok": True, "endpoint": clean_ep, "projectHint": hint, "duet_spaces": enriched}, ensure_ascii=False))
+    else:
+        for sp in enriched:
+            mark = " *" if sp.get("recommended") else ""
+            zones = ",".join(str(z.get("id")) for z in (sp.get("zones") or []) if isinstance(z, dict) and z.get("id"))
+            print(f"{sp['id']}  {sp.get('name', '')}  zones=[{zones}]{mark}")
+    return 0
+
+
+def link_world(
+    world_id: str,
+    manifest_path: Path,
+    *,
+    endpoint: str = "",
+    zone: str = "",
+    global_link: bool = False,
+    token_env: str = "YAPPIN_MCP_TOKEN",
+    as_json: bool = False,
+    opener: Any = None,
+) -> int:
+    clean_wid = (world_id or "").strip()
+    clean_ep = _resolve_endpoint(endpoint, manifest_path if manifest_path.exists() else None)
+    if not clean_wid:
+        print("ERROR --link-world requires a world ID", file=sys.stderr)
+        return 1
+    if not clean_ep or not _is_safe_endpoint(clean_ep):
+        print("ERROR valid HTTPS --endpoint is required (localhost HTTP allowed)", file=sys.stderr)
+        return 1
+    token = _resolve_token(clean_ep, token_env)
+    if not token:
+        print(f"ERROR missing env {token_env} and saved credentials (run --connect-start)", file=sys.stderr)
+        return 2
+    try:
+        spaces = _fetch_duet_spaces(clean_ep, token, opener=opener)
+    except urllib.error.HTTPError as exc:
+        print(f"ERROR HTTP {exc.code}", file=sys.stderr)
+        return 2
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        print(f"ERROR network: {exc}", file=sys.stderr)
+        return 2
+    matched = next((sp for sp in spaces if str(sp.get("id")) == clean_wid), None)
+    if matched is None:
+        print(f"ERROR Duet workspace not found: {clean_wid}", file=sys.stderr)
+        return 1
+    zones = [z for z in (matched.get("zones") or []) if isinstance(z, dict) and z.get("id")]
+    chosen_zone = zone.strip() or (str(zones[0]["id"]) if zones else "personal")
+    duet_info = {
+        "worldId": clean_wid,
+        "worldName": str(matched.get("name") or ""),
+        "defaultZone": chosen_zone,
+        "zones": zones,
+    }
+    written_path = _write_manifest_from_duet(
+        manifest_path,
+        clean_ep,
+        duet_info,
+        root_dir=Path.cwd().resolve(),
+        global_link=global_link,
+    )
+    payload = {
+        "ok": True,
+        "status": "linked",
+        "endpoint": clean_ep,
+        "worldId": clean_wid,
+        "worldName": duet_info["worldName"],
+        "defaultZone": chosen_zone,
+        "manifestPath": str(written_path),
+        "manifestMode": "global" if global_link else "local",
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"LINKED world={clean_wid} zone={chosen_zone} manifest={written_path}")
+    return 0
 
 
 def connect_start(
-    endpoint: str,
+    endpoint: str = "",
     *,
     client_name: str = "Yappin Duet Sync CLI",
     project_hint: str = "",
     scope: str = "mcp:read mcp:write",
+    open_browser: bool = True,
     as_json: bool = False,
     public_caller: Any = None,
+    browser_opener: Any = None,
 ) -> int:
-    clean_ep = endpoint.strip().rstrip("/")
+    clean_ep = _resolve_endpoint(endpoint)
     if not clean_ep or not _is_safe_endpoint(clean_ep):
         print("ERROR valid HTTPS --endpoint is required (localhost HTTP allowed)", file=sys.stderr)
         return 1
@@ -315,14 +649,22 @@ def connect_start(
         "expires_at": int(time.time()) + expires_in,
     }
     _write_secret_json_atomic(_pending_device_path(), pending)
+    should_open = open_browser and (browser_opener is not None or public_caller is None)
+    opened = _maybe_open_browser(
+        pending["verification_uri_complete"],
+        allow_open=should_open,
+        browser_opener=browser_opener,
+    )
     if as_json:
         print(
             json.dumps(
                 {
                     "ok": True,
                     "status": "pending",
+                    "endpoint": clean_ep,
                     "user_code": pending["user_code"],
                     "verification_uri_complete": pending["verification_uri_complete"],
+                    "opened": opened,
                     "expires_in": expires_in,
                     "interval": pending["interval"],
                 },
@@ -333,6 +675,8 @@ def connect_start(
     else:
         print(f"OPEN {pending['verification_uri_complete']}", flush=True)
         print(f"CODE {pending['user_code']}", flush=True)
+        if opened:
+            print("OPENED 1", flush=True)
     return 0
 
 
@@ -340,6 +684,7 @@ def connect_finish(
     manifest_path: Path,
     *,
     wait_seconds: int = 120,
+    global_link: bool = False,
     as_json: bool = False,
     public_caller: Any = None,
     sleep_fn: Any = None,
@@ -382,8 +727,15 @@ def connect_finish(
         if code == 200 and body.get("access_token"):
             _save_token(endpoint, str(body["access_token"]), str(body.get("scope") or ""))
             duet_info = body.get("duet") if isinstance(body.get("duet"), dict) else None
+            written_manifest: Optional[Path] = None
             if duet_info and duet_info.get("worldId"):
-                _write_manifest_from_duet(manifest_path, endpoint, duet_info)
+                written_manifest = _write_manifest_from_duet(
+                    manifest_path,
+                    endpoint,
+                    duet_info,
+                    root_dir=Path.cwd().resolve(),
+                    global_link=global_link,
+                )
             try:
                 pending_path.unlink()
             except OSError:
@@ -394,6 +746,8 @@ def connect_finish(
                 "endpoint": endpoint,
                 "scope": str(body.get("scope") or ""),
                 "credentialsPath": str(_credentials_path()),
+                "manifestPath": str(written_manifest) if written_manifest else None,
+                "manifestMode": ("global" if global_link else "local") if written_manifest else "none",
                 "worldId": str(duet_info.get("worldId")) if duet_info and duet_info.get("worldId") else None,
                 "worldName": str(duet_info.get("worldName")) if duet_info and duet_info.get("worldName") else None,
                 "defaultZone": str(duet_info.get("defaultZone")) if duet_info and duet_info.get("defaultZone") else None,
@@ -432,14 +786,17 @@ def connect_finish(
 
 def connect_interactive(
     manifest_path: Path,
-    endpoint: str,
+    endpoint: str = "",
     *,
     client_name: str = "Yappin Duet Sync CLI",
     project_hint: str = "",
     scope: str = "mcp:read mcp:write",
     wait_seconds: int = 300,
+    open_browser: bool = True,
+    global_link: bool = False,
     as_json: bool = False,
     public_caller: Any = None,
+    browser_opener: Any = None,
     sleep_fn: Any = None,
 ) -> int:
     rc = connect_start(
@@ -447,14 +804,17 @@ def connect_interactive(
         client_name=client_name,
         project_hint=project_hint,
         scope=scope,
+        open_browser=open_browser,
         as_json=as_json,
         public_caller=public_caller,
+        browser_opener=browser_opener,
     )
     if rc != 0:
         return rc
     return connect_finish(
         manifest_path,
         wait_seconds=wait_seconds,
+        global_link=global_link,
         as_json=as_json,
         public_caller=public_caller,
         sleep_fn=sleep_fn,
@@ -553,10 +913,113 @@ def init_manifest(
     return 0
 
 
+def _compute_source_key(source_repo: str, rel_posix: str) -> str:
+    norm_repo = " ".join(source_repo.replace("\\", "/").split()).strip().lower()
+    return hashlib.sha256(f"{norm_repo}:{rel_posix}".encode("utf-8")).hexdigest()[:16]
+
+
+_AUTOSYNC_START = "<!-- yappin:duet-autosync:start -->"
+_AUTOSYNC_END = "<!-- yappin:duet-autosync:end -->"
+
+
+def _strip_autosync_block(text: str) -> str:
+    start = text.find(_AUTOSYNC_START)
+    if start == -1:
+        return text
+    end = text.find(_AUTOSYNC_END, start)
+    if end == -1:
+        return text
+    after = end + len(_AUTOSYNC_END)
+    if after < len(text) and text[after : after + 1] == "\n":
+        after += 1
+    return (text[:start].rstrip() + "\n\n" + text[after:].lstrip()).strip() + "\n"
+
+
+def _render_autosync_block(world_id: str, source_repo: str) -> str:
+    repo_line = f"- Source repo: `{source_repo}`\n" if source_repo else ""
+    return (
+        f"{_AUTOSYNC_START}\n"
+        "## Yappin Duet Auto-Sync (ON)\n"
+        f"- Target Duet workspace: `{world_id}`\n"
+        f"{repo_line}"
+        "- Scope: **linked `.md` files only** (no new files, no `mark_stale`/deletes, no zone/collage edits).\n"
+        "- Whenever you edit any `.md` file that already exists in this Duet workspace "
+        "(matched by `source_key`, `source_path`, or `.yappin-duet.json` state), "
+        "automatically mirror the delta with minimal tokens (`op='patch'`, `mode='update_only'`, `autosync=true`, `if_version=...`, "
+        "or `python3 <skill-dir>/scripts/duet_sync.py --manifest .yappin-duet.json --update-only --autosync-run`).\n"
+        "- Skip unchanged files (`sha256` match). Append one compact line when synced: `Duet: synced <path> -> v<n>`.\n"
+        "- On `VERSION_CONFLICT`, `UPDATE_ONLY_NEW_FILE`, deletion, or any structural change, STOP and ask the user.\n"
+        f"{_AUTOSYNC_END}\n"
+    )
+
+
+def toggle_autosync(
+    manifest_path: Path,
+    action: str,
+    *,
+    rules_file: Path,
+    as_json: bool = False,
+) -> int:
+    if not manifest_path.exists():
+        print(f"ERROR manifest not found: {manifest_path}", file=sys.stderr)
+        return 1
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    world_id = str(manifest.get("worldId") or "").strip()
+    root = Path(str(manifest["root"])).resolve() if manifest.get("root") else manifest_path.parent.resolve()
+    source_repo = str(manifest.get("sourceRepo") or root.name).strip()
+    cfg = manifest.setdefault("autosync", {})
+    mode = action.strip().lower()
+    existing_rules = rules_file.read_text(encoding="utf-8") if rules_file.exists() else ""
+    rule_active = _AUTOSYNC_START in existing_rules and _AUTOSYNC_END in existing_rules
+
+    if mode == "status":
+        enabled = bool(cfg.get("enabled")) and rule_active
+        out = {
+            "ok": True,
+            "enabled": enabled,
+            "manifestEnabled": bool(cfg.get("enabled")),
+            "ruleActive": rule_active,
+            "worldId": world_id,
+            "sourceRepo": source_repo,
+            "rulesFile": str(rules_file),
+            "scope": str(cfg.get("scope") or "linked_md_only"),
+        }
+        print(json.dumps(out, ensure_ascii=False) if as_json else f"AUTOSYNC {'ON' if enabled else 'OFF'} world={world_id} rules={rules_file}")
+        return 0
+
+    if mode == "on":
+        cleaned = _strip_autosync_block(existing_rules).rstrip()
+        block = _render_autosync_block(world_id, source_repo)
+        rules_file.parent.mkdir(parents=True, exist_ok=True)
+        rules_file.write_text(f"{cleaned}\n\n{block}" if cleaned else block, encoding="utf-8")
+        manifest["sourceRepo"] = source_repo
+        manifest["autosync"] = {"enabled": True, "scope": "linked_md_only", "rulesFile": str(rules_file)}
+        _write_json_atomic(manifest_path, manifest)
+        out = {"ok": True, "enabled": True, "worldId": world_id, "sourceRepo": source_repo, "rulesFile": str(rules_file), "scope": "linked_md_only"}
+        print(json.dumps(out, ensure_ascii=False) if as_json else f"AUTOSYNC ON world={world_id} rules={rules_file}")
+        return 0
+
+    if mode == "off":
+        if rules_file.exists():
+            cleaned = _strip_autosync_block(existing_rules).rstrip()
+            rules_file.write_text((cleaned + "\n") if cleaned else "", encoding="utf-8")
+        manifest["autosync"] = {"enabled": False, "scope": "linked_md_only", "rulesFile": str(rules_file)}
+        _write_json_atomic(manifest_path, manifest)
+        out = {"ok": True, "enabled": False, "worldId": world_id, "rulesFile": str(rules_file)}
+        print(json.dumps(out, ensure_ascii=False) if as_json else f"AUTOSYNC OFF world={world_id} rules={rules_file}")
+        return 0
+
+    print(f"ERROR invalid --autosync action: {action} (expected on|off|status)", file=sys.stderr)
+    return 1
+
+
 def run_sync(
     manifest_path: Path,
     *,
     dry_run: bool = False,
+    update_only: bool = False,
+    confirm_plan_hash: str = "",
+    autosync_run: bool = False,
     mark_stale_missing: bool = False,
     as_json: bool = False,
     fallback_hint: bool = False,
@@ -578,6 +1041,7 @@ def run_sync(
     hashes: Dict[str, str] = state.setdefault("hashes", {})
     versions: Dict[str, int] = state.setdefault("versions", {})
     node_ids: Dict[str, str] = state.setdefault("nodeIds", {})
+    source_keys: Dict[str, str] = state.setdefault("sourceKeys", {})
 
     if not world_id or not endpoint:
         print("ERROR manifest missing worldId or endpoint", file=sys.stderr)
@@ -586,17 +1050,26 @@ def run_sync(
         print("ERROR endpoint must use HTTPS without embedded credentials (except localhost/127.0.0.1)", file=sys.stderr)
         return 1
 
-    root = manifest_path.parent.resolve()
+    root = Path(str(manifest["root"])).resolve() if manifest.get("root") else manifest_path.parent.resolve()
+    source_repo = str(manifest.get("sourceRepo") or root.name).strip()
+    effective_update_only = bool(update_only or autosync_run)
     files = _collect_files(root, include, exclude)
     ops: List[Dict[str, Any]] = []
     local_skipped = 0
+    unlinked_new: List[str] = []
     for rel, (text, digest) in files.items():
+        if effective_update_only and rel not in node_ids and rel not in hashes and rel not in source_keys:
+            unlinked_new.append(rel)
+            continue
         if hashes.get(rel) == digest:
             local_skipped += 1
             continue
+        skey = source_keys.get(rel) or _compute_source_key(source_repo, rel)
         op: Dict[str, Any] = {
             "op": "upsert",
             "key": rel,
+            "sourceKey": skey,
+            "sourceRepo": source_repo,
             "zone": default_zone,
             "content": text,
             "contentHash": digest,
@@ -607,7 +1080,7 @@ def run_sync(
             op["ifVersion"] = versions[rel]
         ops.append(op)
 
-    if mark_stale_missing:
+    if mark_stale_missing and not autosync_run:
         for tracked_rel in sorted(set(hashes.keys()) - set(files.keys())):
             op_stale: Dict[str, Any] = {
                 "op": "mark_stale",
@@ -654,20 +1127,27 @@ def run_sync(
 
     total_ok = total_skip = total_conflict = total_stale = total_err = 0
     last_rev: Optional[int] = None
+    last_plan_hash: Optional[str] = None
     all_results: List[Dict[str, Any]] = []
 
     for chunk in _chunk_ops(ops, max_ops, max_bytes):
+        payload: Dict[str, Any] = {
+            "ops": chunk,
+            "defaultZone": default_zone,
+            "sourceRepo": source_repo,
+            "mode": "update_only" if effective_update_only else "sync",
+            "dryRun": dry_run,
+            "autosync": bool(autosync_run),
+            "hasShell": True,
+        }
+        if confirm_plan_hash:
+            payload["confirmPlanHash"] = confirm_plan_hash
         try:
             resp = http_call(
                 sync_url,
                 token,
                 method="POST",
-                payload={
-                    "ops": chunk,
-                    "defaultZone": default_zone,
-                    "dryRun": dry_run,
-                    "hasShell": True,
-                },
+                payload=payload,
             )
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
@@ -686,6 +1166,8 @@ def run_sync(
             return _emit_fallback("workspace read-only", "read_only", as_json=as_json) if fallback_hint else 3
 
         last_rev = resp.get("revision", last_rev)
+        if resp.get("planHash"):
+            last_plan_hash = str(resp["planHash"])
         total_ok += int(resp.get("okCount") or 0)
         total_skip += int(resp.get("skippedCount") or 0)
         total_conflict += int(resp.get("conflictCount") or 0)
@@ -700,6 +1182,8 @@ def run_sync(
             if key and st in ("ok", "skipped"):
                 if item.get("nodeId"):
                     node_ids[key] = str(item["nodeId"])
+                if item.get("sourceKey"):
+                    source_keys[key] = str(item["sourceKey"])
                 if item.get("version") is not None:
                     versions[key] = int(item["version"])
                 if item.get("op") == "mark_stale" and st == "ok":
@@ -708,12 +1192,16 @@ def run_sync(
                     hashes[key] = str(item["contentHash"])
 
     if not dry_run and (total_ok > 0 or total_skip > 0):
+        manifest["sourceRepo"] = source_repo
         _write_json_atomic(manifest_path, manifest)
 
     summary_out = {
         "ok": total_conflict == 0 and total_err == 0,
         "revision": last_rev,
         "dryRun": dry_run,
+        "mode": "update_only" if effective_update_only else "sync",
+        "planHash": last_plan_hash,
+        "unlinkedNew": unlinked_new,
         "okCount": total_ok,
         "skippedCount": total_skip,
         "skippedLocal": local_skipped,
@@ -726,10 +1214,16 @@ def run_sync(
     if as_json:
         print(json.dumps(summary_out, ensure_ascii=False))
     else:
+        extra = ""
+        if dry_run:
+            extra += " dry_run=1"
+        if last_plan_hash:
+            extra += f" plan_hash={last_plan_hash}"
+        if unlinked_new:
+            extra += f" unlinked_new={len(unlinked_new)}"
         print(
             f"SYNC rev={last_rev} ok={total_ok} skip={total_skip} skip_local={local_skipped} "
-            f"conflict={total_conflict} stale={total_stale} err={total_err} tier=rest_script"
-            + (" dry_run=1" if dry_run else "")
+            f"conflict={total_conflict} stale={total_stale} err={total_err} tier=rest_script{extra}"
         )
     return 0 if summary_out["ok"] else 1
 
@@ -740,55 +1234,105 @@ def main() -> int:
     parser.add_argument("--init", action="store_true", help="Create a starter .yappin-duet.json manifest")
     parser.add_argument("--world-id", default="", help="Duet workspace UUID (used with --init)")
     parser.add_argument("--endpoint", default="", help="Yappin backend HTTPS URL (used with --init)")
-    parser.add_argument("--zone", default="personal", help="Default Duet zone ID or @prefix (used with --init)")
+    parser.add_argument("--zone", default="", help="Default Duet zone ID or @prefix (used with --init/--link-world)")
     parser.add_argument("--include", action="append", default=None, help="Include glob pattern (repeatable, used with --init)")
     parser.add_argument("--connect", action="store_true", help="Connect via browser approval link (starts and waits)")
     parser.add_argument("--connect-start", action="store_true", help="Start browser approval flow and print one-time link")
     parser.add_argument("--connect-finish", action="store_true", help="Finish a pending browser approval flow")
+    parser.add_argument("--status", action="store_true", help="Show local/global setup and auth status without printing secrets")
+    parser.add_argument("--list-worlds", action="store_true", help="List Duet workspaces using saved credentials")
+    parser.add_argument("--link-world", default="", help="Link current repo to an existing Duet workspace ID using saved credentials")
+    parser.add_argument("--global-link", action="store_true", help="Store repo manifest under ~/.config/yappin/projects/ instead of inside repo")
+    parser.add_argument("--no-open", action="store_true", help="Do not auto-open the browser during --connect/--connect-start")
     parser.add_argument("--client-name", default="Yappin Duet Sync CLI", help="Client label shown on approval page")
     parser.add_argument("--project-hint", default="", help="Project name shown on approval page")
     parser.add_argument("--wait-seconds", type=int, default=120, help="Max wait seconds for --connect/--connect-finish")
     parser.add_argument("--force", action="store_true", help="Overwrite existing manifest when using --init")
     parser.add_argument("--dry-run", action="store_true", help="Preview sync plan without writing")
+    parser.add_argument("--update-only", action="store_true", help="Update only already-linked files (never create new nodes)")
+    parser.add_argument("--confirm-plan-hash", default="", help="Plan hash approved by the user")
+    parser.add_argument("--autosync", choices=("on", "off", "status"), default="", help="Toggle auto-sync rule block and manifest flag")
+    parser.add_argument("--rules-file", default="AGENTS.md", help="Rules markdown file for --autosync toggle")
+    parser.add_argument("--autosync-run", action="store_true", help="Run silent linked-only autosync update")
     parser.add_argument("--mark-stale-missing", action="store_true", help="Mark removed files as stale")
     parser.add_argument("--json", action="store_true", help="Output JSON summary")
     parser.add_argument("--fallback-hint", action="store_true", help="Emit fallback hint JSON on transport error")
     parser.add_argument("--token-env", default="YAPPIN_MCP_TOKEN", help="Env var holding MCP bearer token")
     args = parser.parse_args()
+    manifest_path = _resolve_manifest_path(args.manifest)
+    if args.status:
+        return show_status(
+            manifest_path,
+            explicit_endpoint=args.endpoint,
+            token_env=args.token_env,
+            as_json=args.json,
+        )
+    if args.list_worlds:
+        return list_worlds(
+            args.endpoint,
+            manifest_path=manifest_path if manifest_path.exists() else None,
+            project_hint=args.project_hint,
+            token_env=args.token_env,
+            as_json=args.json,
+        )
+    if args.link_world:
+        return link_world(
+            args.link_world,
+            manifest_path,
+            endpoint=args.endpoint,
+            zone=args.zone,
+            global_link=args.global_link,
+            token_env=args.token_env,
+            as_json=args.json,
+        )
     if args.connect_start:
         return connect_start(
             args.endpoint,
             client_name=args.client_name,
             project_hint=args.project_hint,
+            open_browser=not args.no_open,
             as_json=args.json,
         )
     if args.connect_finish:
         return connect_finish(
-            Path(args.manifest),
+            manifest_path,
             wait_seconds=args.wait_seconds,
+            global_link=args.global_link,
             as_json=args.json,
         )
     if args.connect:
         return connect_interactive(
-            Path(args.manifest),
+            manifest_path,
             args.endpoint,
             client_name=args.client_name,
             project_hint=args.project_hint,
             wait_seconds=args.wait_seconds,
+            open_browser=not args.no_open,
+            global_link=args.global_link,
+            as_json=args.json,
+        )
+    if args.autosync:
+        return toggle_autosync(
+            manifest_path,
+            args.autosync,
+            rules_file=Path(args.rules_file),
             as_json=args.json,
         )
     if args.init:
         return init_manifest(
-            Path(args.manifest),
+            manifest_path,
             world_id=args.world_id,
-            endpoint=args.endpoint,
-            zone=args.zone,
+            endpoint=args.endpoint or DEFAULT_ENDPOINT,
+            zone=args.zone or "personal",
             include=args.include,
             force=args.force,
         )
     return run_sync(
-        Path(args.manifest),
+        manifest_path,
         dry_run=args.dry_run,
+        update_only=args.update_only,
+        confirm_plan_hash=args.confirm_plan_hash,
+        autosync_run=args.autosync_run,
         mark_stale_missing=args.mark_stale_missing,
         as_json=args.json,
         fallback_hint=args.fallback_hint,
