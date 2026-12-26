@@ -13,12 +13,26 @@ Keep documentation and notes inside a Yappin Duet workspace synchronized with mi
 ## Locate Configuration
 
 1. Look for `.yappin-duet.json` in the current project root (contains `worldId`, `endpoint`, `defaultZone`, `include`/`exclude`, and local `state`).
-2. If missing and the user has shell access, initialize it via:
+2. If `.yappin-duet.json` or credentials are missing and the user has shell access, prefer **one-link browser pairing** (RFC 8628 device flow):
+   - Short-timeout agents (recommended):
+     ```bash
+     python3 <skill-dir>/scripts/duet_sync.py --connect-start --endpoint "<https-url>"
+     ```
+     Send the printed `OPEN` URL and `CODE` to the user. After they approve in the browser (picking the Duet workspace and zone), run:
+     ```bash
+     python3 <skill-dir>/scripts/duet_sync.py --connect-finish --manifest .yappin-duet.json
+     ```
+   - Interactive terminals:
+     ```bash
+     python3 <skill-dir>/scripts/duet_sync.py --connect --endpoint "<https-url>"
+     ```
+   - Tokens are stored outside the repo in `~/.config/yappin/credentials.json` (`0600`). `YAPPIN_MCP_TOKEN` overrides it if set.
+   - Ask the user for `endpoint` if unknown. Do not guess URLs.
+3. Manual fallback if device flow is unavailable:
    ```bash
    python3 <skill-dir>/scripts/duet_sync.py --init --world-id "<uuid>" --endpoint "<https-url>" --zone "<zone-id>"
    ```
-   Ask the user for `worldId` and `endpoint` if unknown. Do not guess URLs.
-3. Never read, print, or commit `YAPPIN_MCP_TOKEN` or `.yappin-duet.json`.
+4. Never read, print, or commit `YAPPIN_MCP_TOKEN`, `~/.config/yappin/credentials.json`, or `.yappin-duet.json`.
 
 ## Adaptive Routing (lowest token cost first)
 

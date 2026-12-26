@@ -22,6 +22,16 @@ Load this file only when resolving conflicts, debugging errors, or constructing 
 }
 ```
 
+## Device Authorization (Browser One-Link Connect)
+
+- `POST /api/v1/mcp/oauth/device/code`
+  - Body: `{ "client_name": "Yappin Duet Sync CLI", "scope": "mcp:read mcp:write", "project_hint": "<folder>" }`.
+  - Returns `device_code` (secret, kept locally), `user_code` (short code shown to user), `verification_uri_complete`, `expires_in`, `interval`.
+- `POST /api/v1/mcp/oauth/device/token`
+  - Body: `{ "device_code": "...", "grant_type": "urn:ietf:params:oauth:grant-type:device_code" }`.
+  - Returns `authorization_pending`, `slow_down`, `expired_token`, `access_denied`, or `200` with `access_token`, `scope`, `endpoint`, and optional `duet` (`worldId`, `worldName`, `defaultZone`, `zones`, `mcpWriteEnabled`).
+  - CLI stores the token outside the project at `~/.config/yappin/credentials.json` (`0600`) and writes `.yappin-duet.json` with zero secrets.
+
 ## REST Endpoints (MCP Bearer Token)
 
 - `GET /api/v1/mcp/duet/{world_id}/sync/capabilities?has_shell=true`

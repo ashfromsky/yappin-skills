@@ -8,6 +8,8 @@ import json
 import os
 import sys
 import tempfile
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -153,6 +155,310 @@ def _write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _config_dir() -> Path:
+    xdg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "yappin"
+
+
+def _credentials_path() -> Path:
+    return _config_dir() / "credentials.json"
+
+
+def _pending_device_path() -> Path:
+    return _config_dir() / "pending-device.json"
+
+
+def _write_secret_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    content = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".yappin-sec-", dir=str(path.parent))
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _load_saved_token(endpoint: str) -> str:
+    cred_path = _credentials_path()
+    if not cred_path.exists():
+        return ""
+    try:
+        data = json.loads(cred_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    entry = data.get(endpoint.rstrip("/"))
+    if isinstance(entry, dict):
+        return str(entry.get("token") or "").strip()
+    return ""
+
+
+def _save_token(endpoint: str, token: str, scope: str = "") -> None:
+    cred_path = _credentials_path()
+    existing: Dict[str, Any] = {}
+    if cred_path.exists():
+        try:
+            loaded = json.loads(cred_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
+    existing[endpoint.rstrip("/")] = {
+        "token": token,
+        "scope": scope,
+        "savedAt": int(time.time()),
+    }
+    _write_secret_json_atomic(cred_path, existing)
+
+
+def _resolve_token(endpoint: str, token_env: str) -> str:
+    env_tok = (os.environ.get(token_env) or "").strip()
+    if env_tok:
+        return env_tok
+    return _load_saved_token(endpoint)
+
+
+def _http_json_public(
+    url: str,
+    payload: Dict[str, Any],
+    *,
+    timeout: float = 30.0,
+) -> Tuple[int, Dict[str, Any]]:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+    )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return int(resp.status), json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw) if raw else {}
+        except ValueError:
+            body = {"error": f"http_{exc.code}", "error_description": raw[:200]}
+        return int(exc.code), body if isinstance(body, dict) else {}
+
+
+def _write_manifest_from_duet(manifest_path: Path, endpoint: str, duet: Dict[str, Any]) -> None:
+    existing: Dict[str, Any] = {}
+    if manifest_path.exists():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
+    manifest: Dict[str, Any] = {
+        "version": 1,
+        "worldId": str(duet.get("worldId") or existing.get("worldId") or ""),
+        "endpoint": endpoint.rstrip("/"),
+        "defaultZone": str(duet.get("defaultZone") or existing.get("defaultZone") or "personal"),
+        "preferredTier": str(existing.get("preferredTier") or "auto"),
+        "include": list(existing.get("include") or DEFAULT_INCLUDE),
+        "exclude": list(existing.get("exclude") or DEFAULT_EXCLUDE),
+        "zones": list(duet.get("zones") or existing.get("zones") or []),
+        "state": dict(existing.get("state") or {"versions": {}, "hashes": {}, "nodeIds": {}}),
+    }
+    _write_json_atomic(manifest_path, manifest)
+
+
+def connect_start(
+    endpoint: str,
+    *,
+    client_name: str = "Yappin Duet Sync CLI",
+    project_hint: str = "",
+    scope: str = "mcp:read mcp:write",
+    as_json: bool = False,
+    public_caller: Any = None,
+) -> int:
+    clean_ep = endpoint.strip().rstrip("/")
+    if not clean_ep or not _is_safe_endpoint(clean_ep):
+        print("ERROR valid HTTPS --endpoint is required (localhost HTTP allowed)", file=sys.stderr)
+        return 1
+    caller = public_caller or _http_json_public
+    hint = (project_hint or Path.cwd().name).strip()[:120]
+    try:
+        code, body = caller(
+            f"{clean_ep}/api/v1/mcp/oauth/device/code",
+            {"client_name": client_name, "scope": scope, "project_hint": hint},
+        )
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        print(f"ERROR network: {exc}", file=sys.stderr)
+        return 2
+    if code != 200 or not body.get("device_code") or not body.get("verification_uri_complete"):
+        print(f"ERROR device auth failed: {body.get('error_description') or body.get('error') or code}", file=sys.stderr)
+        return 1
+
+    expires_in = int(body.get("expires_in") or 600)
+    pending = {
+        "endpoint": clean_ep,
+        "device_code": str(body["device_code"]),
+        "user_code": str(body.get("user_code") or ""),
+        "verification_uri_complete": str(body["verification_uri_complete"]),
+        "interval": max(1, int(body.get("interval") or 3)),
+        "expires_at": int(time.time()) + expires_in,
+    }
+    _write_secret_json_atomic(_pending_device_path(), pending)
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "status": "pending",
+                    "user_code": pending["user_code"],
+                    "verification_uri_complete": pending["verification_uri_complete"],
+                    "expires_in": expires_in,
+                    "interval": pending["interval"],
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+    else:
+        print(f"OPEN {pending['verification_uri_complete']}", flush=True)
+        print(f"CODE {pending['user_code']}", flush=True)
+    return 0
+
+
+def connect_finish(
+    manifest_path: Path,
+    *,
+    wait_seconds: int = 120,
+    as_json: bool = False,
+    public_caller: Any = None,
+    sleep_fn: Any = None,
+) -> int:
+    pending_path = _pending_device_path()
+    if not pending_path.exists():
+        print("ERROR no pending connection found; run --connect-start first", file=sys.stderr)
+        return 1
+    try:
+        pending = json.loads(pending_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print("ERROR corrupt pending connection state", file=sys.stderr)
+        return 1
+
+    endpoint = str(pending.get("endpoint") or "").rstrip("/")
+    device_code = str(pending.get("device_code") or "")
+    interval = max(1, int(pending.get("interval") or 3))
+    expires_at = int(pending.get("expires_at") or 0)
+    if not endpoint or not _is_safe_endpoint(endpoint) or not device_code:
+        print("ERROR invalid pending connection state", file=sys.stderr)
+        return 1
+
+    caller = public_caller or _http_json_public
+    sleeper = sleep_fn or time.sleep
+    deadline = min(expires_at, int(time.time()) + max(0, int(wait_seconds)))
+
+    while True:
+        try:
+            code, body = caller(
+                f"{endpoint}/api/v1/mcp/oauth/device/token",
+                {
+                    "device_code": device_code,
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                },
+            )
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            print(f"ERROR network: {exc}", file=sys.stderr)
+            return 2
+
+        if code == 200 and body.get("access_token"):
+            _save_token(endpoint, str(body["access_token"]), str(body.get("scope") or ""))
+            duet_info = body.get("duet") if isinstance(body.get("duet"), dict) else None
+            if duet_info and duet_info.get("worldId"):
+                _write_manifest_from_duet(manifest_path, endpoint, duet_info)
+            try:
+                pending_path.unlink()
+            except OSError:
+                pass
+            result = {
+                "ok": True,
+                "status": "connected",
+                "endpoint": endpoint,
+                "scope": str(body.get("scope") or ""),
+                "credentialsPath": str(_credentials_path()),
+                "worldId": str(duet_info.get("worldId")) if duet_info and duet_info.get("worldId") else None,
+                "worldName": str(duet_info.get("worldName")) if duet_info and duet_info.get("worldName") else None,
+                "defaultZone": str(duet_info.get("defaultZone")) if duet_info and duet_info.get("defaultZone") else None,
+            }
+            if as_json:
+                print(json.dumps(result, ensure_ascii=False))
+            else:
+                target = f" world={result['worldId']} zone={result['defaultZone']}" if result["worldId"] else ""
+                print(f"CONNECTED endpoint={endpoint}{target}")
+            return 0
+
+        err = str(body.get("error") or "")
+        if err == "slow_down":
+            interval += 2
+        elif err == "authorization_pending":
+            pass
+        elif err in ("access_denied", "expired_token", "invalid_grant"):
+            try:
+                pending_path.unlink()
+            except OSError:
+                pass
+            print(f"ERROR authorization {err}", file=sys.stderr)
+            return 3
+        else:
+            print(f"ERROR token exchange failed: {body.get('error_description') or err or code}", file=sys.stderr)
+            return 1
+
+        if int(time.time()) >= deadline:
+            if as_json:
+                print(json.dumps({"ok": False, "status": "pending", "reason": "timeout"}, ensure_ascii=False))
+            else:
+                print("PENDING run --connect-finish after approving in browser")
+            return 2
+        sleeper(interval)
+
+
+def connect_interactive(
+    manifest_path: Path,
+    endpoint: str,
+    *,
+    client_name: str = "Yappin Duet Sync CLI",
+    project_hint: str = "",
+    scope: str = "mcp:read mcp:write",
+    wait_seconds: int = 300,
+    as_json: bool = False,
+    public_caller: Any = None,
+    sleep_fn: Any = None,
+) -> int:
+    rc = connect_start(
+        endpoint,
+        client_name=client_name,
+        project_hint=project_hint,
+        scope=scope,
+        as_json=as_json,
+        public_caller=public_caller,
+    )
+    if rc != 0:
+        return rc
+    return connect_finish(
+        manifest_path,
+        wait_seconds=wait_seconds,
+        as_json=as_json,
+        public_caller=public_caller,
+        sleep_fn=sleep_fn,
+    )
 
 
 def _http_json(
@@ -330,11 +636,15 @@ def run_sync(
             print(f"SYNC ok=0 skip_local={local_skipped} conflict=0 stale=0 tier=rest_script")
         return 0
 
-    token = (os.environ.get(token_env) or "").strip()
+    token = _resolve_token(endpoint, token_env)
     if not token:
         if fallback_hint:
-            return _emit_fallback(f"missing env {token_env}", "mcp_batch", as_json=as_json)
-        print(f"ERROR missing env {token_env}", file=sys.stderr)
+            return _emit_fallback(
+                f"missing env {token_env} and saved credentials (run --connect)",
+                "mcp_batch",
+                as_json=as_json,
+            )
+        print(f"ERROR missing env {token_env} and saved credentials (run --connect)", file=sys.stderr)
         return 2
 
     http_call = opener or _http_json
@@ -432,6 +742,12 @@ def main() -> int:
     parser.add_argument("--endpoint", default="", help="Yappin backend HTTPS URL (used with --init)")
     parser.add_argument("--zone", default="personal", help="Default Duet zone ID or @prefix (used with --init)")
     parser.add_argument("--include", action="append", default=None, help="Include glob pattern (repeatable, used with --init)")
+    parser.add_argument("--connect", action="store_true", help="Connect via browser approval link (starts and waits)")
+    parser.add_argument("--connect-start", action="store_true", help="Start browser approval flow and print one-time link")
+    parser.add_argument("--connect-finish", action="store_true", help="Finish a pending browser approval flow")
+    parser.add_argument("--client-name", default="Yappin Duet Sync CLI", help="Client label shown on approval page")
+    parser.add_argument("--project-hint", default="", help="Project name shown on approval page")
+    parser.add_argument("--wait-seconds", type=int, default=120, help="Max wait seconds for --connect/--connect-finish")
     parser.add_argument("--force", action="store_true", help="Overwrite existing manifest when using --init")
     parser.add_argument("--dry-run", action="store_true", help="Preview sync plan without writing")
     parser.add_argument("--mark-stale-missing", action="store_true", help="Mark removed files as stale")
@@ -439,6 +755,28 @@ def main() -> int:
     parser.add_argument("--fallback-hint", action="store_true", help="Emit fallback hint JSON on transport error")
     parser.add_argument("--token-env", default="YAPPIN_MCP_TOKEN", help="Env var holding MCP bearer token")
     args = parser.parse_args()
+    if args.connect_start:
+        return connect_start(
+            args.endpoint,
+            client_name=args.client_name,
+            project_hint=args.project_hint,
+            as_json=args.json,
+        )
+    if args.connect_finish:
+        return connect_finish(
+            Path(args.manifest),
+            wait_seconds=args.wait_seconds,
+            as_json=args.json,
+        )
+    if args.connect:
+        return connect_interactive(
+            Path(args.manifest),
+            args.endpoint,
+            client_name=args.client_name,
+            project_hint=args.project_hint,
+            wait_seconds=args.wait_seconds,
+            as_json=args.json,
+        )
     if args.init:
         return init_manifest(
             Path(args.manifest),
